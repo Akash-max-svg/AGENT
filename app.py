@@ -1,19 +1,30 @@
 """ShopAssist - simple Streamlit UI.   Run:  streamlit run app.py
 Enter a ticket ID (e.g. T00042) to resolve it, or just chat. Type 0 to start over."""
 import re
+import sqlite3
 
 import streamlit as st
 
 import agent
 import tools
-from db import query_one
+from db import init_db, query_one
+
+
+@st.cache_resource
+def _initialize_database():
+    init_db()
+    return True
+
+
+_initialize_database()
 
 st.title("ShopAssist")
 st.caption("Enter a ticket ID like T00042 to resolve it, or just chat. "
            "Every chat is logged as a ticket. Type 0 to start over.")
 
 st.session_state.setdefault("shown", [])                    # messages displayed on screen
-st.session_state.setdefault("session", agent.ChatSession())  # chat conversation + its ticket
+if "session" not in st.session_state:
+    st.session_state["session"] = agent.ChatSession()
 
 
 def snapshot(ticket_id):
@@ -47,17 +58,20 @@ for m in st.session_state.shown:
 #tihs jsut displays the content on frontend chat screen
 if text := st.chat_input("Ticket ID or message"):
     text = text.strip()
-    if text == "0":
-        st.session_state.shown, st.session_state.session = [], agent.ChatSession()
+    if text:
+        if text == "0":
+            st.session_state.shown, st.session_state.session = [], agent.ChatSession()
+            st.rerun()
+        st.session_state.shown.append({"role": "user", "content": text})
+        with st.spinner("Working..."):
+            try:
+                if re.fullmatch(r"T\d+", text, re.I):
+                    reply = handle_ticket(text.upper())
+                else:
+                    reply = st.session_state.session.send(text)
+            except agent.AgentConfigurationError as exc:
+                reply = str(exc)
+            except sqlite3.Error:
+                reply = "The support database is temporarily unavailable. Please try again later."
+        st.session_state.shown.append({"role": "assistant", "content": reply})
         st.rerun()
-    st.session_state.shown.append({"role": "user", "content": text})
-    with st.spinner("Working..."):
-        try:
-            if re.fullmatch(r"T\d+", text, re.I): #re.I is used to ignore case
-                reply = handle_ticket(text.upper()) #converting if t is there in text we convert it to T
-            else:
-                reply = st.session_state.session.send(text)
-        except Exception as e:  # e.g. missing API key
-            reply = f"Something went wrong: {e}"
-    st.session_state.shown.append({"role": "assistant", "content": reply})
-    st.rerun()

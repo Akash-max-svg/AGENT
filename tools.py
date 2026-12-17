@@ -366,21 +366,21 @@ def claim_warranty(order_id, email, product_id=None, ticket_id=None, as_of=None)
                        "the amount is credited after the call."}
 
 
-def add_feedback(order_id, rating, feedback="", ticket_id=None):
+def add_feedback(order_id, email, rating, feedback="", ticket_id=None):
     """Save feedback for an order, unless it is still shipped or processing."""
-    if  not order_id.strip():
+    if not isinstance(order_id, str) or not order_id.strip():
         return {"error": "An order ID is required."}
-    if  isinstance(rating, int) and not 1 <= rating <= 5:
+    if not isinstance(email, str) or not email.strip():
+        return {"error": "A customer email is required to verify the order."}
+    if type(rating) is not int or not 1 <= rating <= 5:
         return {"error": "Rating must be a whole number from 1 to 5."}
     if feedback is not None and not isinstance(feedback, str):
         return {"error": "Feedback must be text."}
 
     with transaction() as conn:
-        order = conn.execute(
-            "SELECT o.order_id, o.status  FROM orders o WHERE o.order_id = ?",
-            (order_id.strip().upper(),)).fetchone()
-        if order is None:
-            return {"error": f"Order {order_id} not found."}
+        order, err = _verified_order(conn, order_id, email)
+        if err:
+            return err
         if order["status"] in ("shipped", "processing"):
             return {"error": f"Feedback cannot be submitted for an order that is {order['status']}.",
                     "status": order["status"]}
@@ -392,7 +392,7 @@ def add_feedback(order_id, rating, feedback="", ticket_id=None):
                      "VALUES (?, ?, ?, ?)",
                      (order["order_id"], rating, feedback or None, _now()))
         if ticket_id:
-            _link_ticket(conn, ticket_id, dict(order))
+            _link_ticket(conn, ticket_id, order)
             _close_ticket(conn, ticket_id, resolution=f"Feedback submitted for order {order['order_id']}")
     return {"success": True, "order_id": order["order_id"], "status": order["status"],
             "rating": rating, "ticket_id": ticket_id}
@@ -457,18 +457,23 @@ TOOL_SCHEMAS = [
     {
 "name": "add_feedback", "description": "Save feedback for an order, unless it is still shipped or processing. A rating from 1 to 5 is required.",
      "input_schema": {"type": "object", "properties": {"order_id": _ORDER,
+                      "email": _EMAIL,
                       "rating": {"type": "integer", "minimum": 1, "maximum": 5},
                       "feedback": {"type": "string", "description": "Optional text feedback"}},
-                      "required": ["order_id", "rating"]}
+                      "required": ["order_id", "email", "rating"]}
     }
 ]
 
 
 def run_tool(name, args, ticket_id=None):
     """Run a model-requested tool. The conversation's ticket is attached by us, not by the model."""
+    if not isinstance(name, str):
+        return {"error": "Tool name must be a string."}
     fn = TOOLS.get(name)
     if not fn:
         return {"error": f"Unknown tool {name}"}
+    if not isinstance(args, dict):
+        return {"error": "Tool arguments must be a JSON object."}
     args = {k: v for k, v in args.items() if k not in HIDDEN_ARGS}
     if name in TICKET_TOOLS:
         args["ticket_id"] = ticket_id

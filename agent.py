@@ -2,7 +2,7 @@
 
 Setup:
     pip install -r requirements.txt
-    python generate_data.py                  # creates shopease.db
+    python generate_data.py                  # add sample records to shopease.db
     put your key in a .env file next to this script:  GROQ_API_KEY=gsk_...
     (get a key at https://console.groq.com/keys)
 Usage:
@@ -18,14 +18,16 @@ from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
-from groq import Groq
+from groq import APIError, Groq
+from streamlit import secrets
 
+from db import init_db
 from tools import (TOOL_SCHEMAS, lookup_order, cancel_order, check_refund_eligibility, claim_warranty,
                    close_ticket, create_ticket, escalate_to_human, get_customer_email, get_ticket,
                    issue_refund, run_tool)
 
 load_dotenv(Path(__file__).with_name(".env"))
-MODEL ="openai/gpt-oss-120b"
+MODEL = os.getenv("SHOPASSIST_MODEL", "openai/gpt-oss-120b")
 MAX_STEPS = 8 #the agent loop iterates up to this many times before giving up and escalating to a human agent.
 
 SYSTEM  = """You are ShopAssist, the customer
@@ -46,7 +48,7 @@ Rules:
 - Escalate with escalate_to_human when: the tool says requires_human, a double charge or fraud is reported,
   the customer is abusive or threatens legal action, asks for a human, or the policy doesn't clearly cover the case.
 - Never ask for or repeat card numbers or passwords.
-- For order feedback, collect the order ID and a whole-number rating from 1 to 5,
+- For order feedback, collect the customer's email, order ID and a whole-number rating from 1 to 5,
   and an optional written comment. Use the add_feedback tool to save it. Do not say feedback was saved
   unless the tool returns success; explain any error returned by the tool.
 - After taking an action, tell the customer exactly what you did and what happens next."""
@@ -63,15 +65,24 @@ GROQ_TOOLS = [
 _CLIENT = None
 
 
+class AgentConfigurationError(RuntimeError):
+    """Raised when required AI service configuration is unavailable."""
+
+
 def _client():
     """Create the Groq client on first use so a missing key gives a clear message."""
     global _CLIENT
     if _CLIENT is None:
         key = os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key")
         if not key:
-            raise RuntimeError("GROQ_API_KEY not found. Add the line GROQ_API_KEY=gsk_... to the .env file "
-                               "next to agent.py (create a key at https://console.groq.com/keys).")
-        _CLIENT = Groq(api_key=key)
+            try:
+                key = secrets.get("GROQ_API_KEY") or secrets.get("groq_api_key")
+            except FileNotFoundError:
+                key = None
+        if not isinstance(key, str) or not key.strip():
+            raise AgentConfigurationError(
+                "GROQ_API_KEY is not configured. Set it in the local .env file or Streamlit Cloud secrets.")
+        _CLIENT = Groq(api_key=key.strip())
     return _CLIENT
 
 
@@ -81,11 +92,15 @@ def run_turn(messages, ticket_id=None):
     if ticket_id:
         system += (f"\n\nThis conversation is logged as ticket {ticket_id}. The system attaches it to your tool calls automatically, so never ask the customer for it.")
     for _ in range(MAX_STEPS):
-        resp = _client().chat.completions.create(
-            model=MODEL, 
-            messages=[{"role": "system", "content": system}] + messages,
-              #we add messages to the system prompt so the model sees the conversation history.
-            tools=GROQ_TOOLS, tool_choice="auto", temperature=0.2)
+        try:
+            resp = _client().chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "system", "content": system}] + messages,
+                tools=GROQ_TOOLS, tool_choice="auto", temperature=0.2)
+        except APIError:
+            return "The AI service is temporarily unavailable. Please try again later."
+        if not resp.choices:
+            return "The AI service returned an empty response. Please try again."
         msg = resp.choices[0].message
 #         msg = {
 #     "role": "assistant",
@@ -109,14 +124,17 @@ def run_turn(messages, ticket_id=None):
                 for c in msg.tool_calls] #holds list of tool calls reqquested by the model 
         messages.append(entry) #adding the model's response to the conversation history
         if not msg.tool_calls:
-            return msg.content
+            return msg.content or "I couldn't generate a response. Please try again."
         for call in msg.tool_calls:
             try:
                 args = json.loads(call.function.arguments or "{}")
             except json.JSONDecodeError:
-                args = {}
-            out = run_tool(call.function.name, args, ticket_id)
-            print(f"  [tool] {call.function.name}({json.dumps(args)}) -> {json.dumps(out)[:150]}")
+                out = {"error": "Tool arguments were not valid JSON."}
+            else:
+                if not isinstance(args, dict):
+                    out = {"error": "Tool arguments must be a JSON object."}
+                else:
+                    out = run_tool(call.function.name, args, ticket_id)
             messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(out)}) 
             #adding the tool's output to the conversation history
 
@@ -138,6 +156,8 @@ class ChatSession:
         return self.ticket_id is not None and get_ticket(self.ticket_id)["status"] == "open"
 
     def send(self, text):
+        if not isinstance(text, str) or not text.strip():
+            return "Please enter a message before sending."
         intro = ""
         if not self._has_open_ticket():          # first message, or the last issue was already closed
             self.ticket_id = create_ticket(text)["ticket_id"]
@@ -153,12 +173,17 @@ class ChatSession:
 
 
 def chat():
+    init_db()
     session = ChatSession() #we are defining a object of Chatsession class
     print(f"ShopAssist ready (model: {MODEL}). Type 0 (or 'quit') to exit.\n")
     try:
         while (user := input("You: ").strip()).lower() not in ("0", "quit", "exit"):
             if user:
-                print(f"\nShopAssist: {session.send(user)}\n")
+                try:
+                    reply = session.send(user)
+                except AgentConfigurationError as exc:
+                    reply = str(exc)
+                print(f"\nShopAssist: {reply}\n")
     except (KeyboardInterrupt, EOFError):
         pass
     print("\nGoodbye!")
@@ -269,15 +294,18 @@ def _handle_with_model(t, email):
               "Resolve it if routine; otherwise escalate. Write the reply to send to the customer.")
     return run_turn([{"role": "user", "content": prompt}], ticket_id=t["ticket_id"])
 
-def _handle_feedback(t):
+def _handle_feedback(t, email):
     order_context = (f"Order ID: {t['order_id']}" if t["order_id"]
                      else "The order ID is not yet known.")
+    identity_context = (f"Customer email (verified via account login): {email}"
+                        if email else "Customer email is not known; ask for it before saving feedback.")
     prompt = (f"Ticket {t['ticket_id']} is an order feedback request.\n"
               f"{order_context}\n"
+              f"{identity_context}\n"
               f"Customer message: {t['message']}\n\n"
               "Use the add_feedback tool if the message gives a whole-number rating from 1 to 5. "
               "Include any written comment the customer provided. Do not invent a rating. "
-              "Ask the customer for any missing order ID or valid rating and leave the ticket open. "
+              "Ask the customer for any missing email, order ID, or valid rating and leave the ticket open. "
               "Do not ask for details that are already provided above.")
     return run_turn([{"role": "user", "content": prompt}], ticket_id=t["ticket_id"])
 
@@ -300,12 +328,17 @@ def ticket_reply(ticket_id):
     if category in ("delivery", "order_status"):
         return _handle_delivery(t, email)
     if category == "feedback":
-        return _handle_feedback(t)
+        return _handle_feedback(t, email)
     return _handle_with_model(t, email)
 
 
 def process_ticket(ticket_id):
-    print(f"\nShopAssist reply:\n{ticket_reply(ticket_id)}")
+    init_db()
+    try:
+        reply = ticket_reply(ticket_id)
+    except AgentConfigurationError as exc:
+        reply = str(exc)
+    print(f"\nShopAssist reply:\n{reply}")
 
 
 if __name__ == "__main__":

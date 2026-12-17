@@ -7,7 +7,6 @@ from datetime import date, timedelta
 
 from db import DB_PATH, init_db, transaction
 
-random.seed(42)
 TODAY = date.today()
 
 FIRST = ["Aarav", "Priya", "Rahul", "Sneha", "Vikram", "Ananya", "Karthik", "Divya", "Arjun", "Meera",
@@ -140,40 +139,41 @@ def make_tickets(orders):
 
 
 def main():
-    for suffix in ("", "-wal", "-shm"):                 # start from a clean database
-        DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
+    random.seed(42)
     init_db()
-    #this function initializes the database by creating the necessary tables
-    #  and schema defined in the SCHEMA variable. 
-    # It ensures that the database is ready to store customer, order, and ticket data.
 
     customers = make_customers()
     orders, items = make_orders(customers)
     tickets = make_tickets(orders)
 
     with transaction() as conn:
-        conn.executemany(
-            "INSERT INTO customers (customer_id, name, email, city, tier, joined) " 
+        customer_rows = conn.executemany(
+            "INSERT OR IGNORE INTO customers (customer_id, name, email, city, tier, joined) "
             #column names in the customers table
             "VALUES (:customer_id, :name, :email, :city, :tier, :joined)", customers)
              #values are unpaked from the customers list of dictionaries
         #conn.executemany() is a method that allows us to execute the same SQL statement
         # multiple times with different parameter values. It takes two arguments: the SQL statement and a
-        conn.executemany(
-            "INSERT INTO orders (order_id, customer_id, total, order_date, status, delivered_date, "
+        existing_order_ids = {
+            row["order_id"] for row in conn.execute("SELECT order_id FROM orders")
+        }
+        order_rows = conn.executemany(
+            "INSERT OR IGNORE INTO orders (order_id, customer_id, total, order_date, status, delivered_date, "
             "tracking, payment_method, payment_status) "
             "VALUES (:order_id, :customer_id, :total, :order_date, :status, :delivered_date, "
             ":tracking, :payment_method, :payment_status)", orders)
-        conn.executemany(
+        new_order_items = [item for item in items if item["order_id"] not in existing_order_ids]
+        item_rows = conn.executemany(
             "INSERT INTO order_items (order_id, product_id, name, price, qty, warranty_months) "
-            "VALUES (:order_id, :product_id, :name, :price, :qty, :warranty_months)", items)
-        conn.executemany(
-            "INSERT INTO tickets (ticket_id, customer_id, order_id, category, subject, message, "
+            "VALUES (:order_id, :product_id, :name, :price, :qty, :warranty_months)", new_order_items)
+        ticket_rows = conn.executemany(
+            "INSERT OR IGNORE INTO tickets (ticket_id, customer_id, order_id, category, subject, message, "
             "priority, created_at) "
             "VALUES (:ticket_id, :customer_id, :order_id, :category, :subject, :message, "
             ":priority, :created_at)", tickets)
 
-    print(f"Wrote {len(customers)} customers, {len(orders)} orders, {len(tickets)} tickets to {DB_PATH}")
+    print(f"Added {customer_rows.rowcount} customers, {order_rows.rowcount} orders, "
+          f"{item_rows.rowcount} items, and {ticket_rows.rowcount} tickets to {DB_PATH}")
 
 
 if __name__ == "__main__":

@@ -116,6 +116,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_order   ON tickets(order_id);
 
 def connect():
     """Open a new connection. We open one per operation, so threads never share one."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)  # we manage transactions
     conn.row_factory = sqlite3.Row
     #Setting conn.row_factory = sqlite3.Row changes the format
