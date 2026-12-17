@@ -7,17 +7,19 @@ import streamlit as st
 
 import agent
 import tools
-from db import query_one
-from generate_data import seed_if_empty
+from db import DB_PATH, query_one
+from generate_data import ensure_starter_data
 
 
 @st.cache_resource
-def _initialize_database():
-    seed_if_empty()
-    return True
+def _initialize_database(database_path):
+    if database_path != str(DB_PATH):
+        raise RuntimeError("The cached database path no longer matches the configured database path.")
+    return ensure_starter_data()
 
 
-_initialize_database()
+_initialize_database(str(DB_PATH))
+ensure_starter_data(initialize_schema=False, log_diagnostics=False)
 
 st.title("ShopAssist")
 st.caption("Enter a ticket ID like T00042 to resolve it, or just chat. "

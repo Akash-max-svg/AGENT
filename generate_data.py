@@ -1,8 +1,18 @@
 """Add ShopEase starter data in SQLite without deleting existing records."""
+import logging
 import random
+import sqlite3
 from datetime import date, timedelta
 
 from db import DB_PATH, init_db, read, transaction
+
+LOGGER = logging.getLogger(__name__)
+REQUIRED_TABLES = (
+    "customers", "orders", "order_items", "tickets", "refunds",
+    "cancellations", "warranty_claims", "escalations", "feedback",
+)
+STARTER_TICKET_IDS = tuple(f"T{i:05d}" for i in range(1, 301))
+DIAGNOSTIC_TICKET_IDS = ("T00010", "T00042")
 
 TODAY = date.today()
 
@@ -167,28 +177,116 @@ def _seed_data():
             "VALUES (:ticket_id, :customer_id, :order_id, :category, :subject, :message, "
             ":priority, :created_at)", tickets)
 
-    print(f"Added {customer_rows.rowcount} customers, {order_rows.rowcount} orders, "
-          f"{item_rows.rowcount} items, and {ticket_rows.rowcount} tickets to {DB_PATH}")
+    return {
+        "customers": customer_rows.rowcount,
+        "orders": order_rows.rowcount,
+        "items": item_rows.rowcount,
+        "tickets": ticket_rows.rowcount,
+    }
 
 
-def seed_if_empty():
-    """Seed starter data only when the database has no customers, orders, or tickets."""
-    init_db()
+def _database_diagnostics(stage, log=True):
     with read() as conn:
-        has_data = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM customers) "
-            "OR EXISTS (SELECT 1 FROM orders) "
-            "OR EXISTS (SELECT 1 FROM tickets)"
-        ).fetchone()[0]
-    if has_data:
+        existing_tables = {
+            row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        table_status = {name: name in existing_tables for name in REQUIRED_TABLES}
+        row_counts = {
+            name: (
+                conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                if table_status[name] else None
+            )
+            for name in ("customers", "orders", "tickets")
+        }
+        existing_starter_ids = set()
+        if table_status["tickets"]:
+            existing_starter_ids = {
+                row["ticket_id"] for row in conn.execute(
+                    "SELECT ticket_id FROM tickets WHERE ticket_id BETWEEN ? AND ?",
+                    (STARTER_TICKET_IDS[0], STARTER_TICKET_IDS[-1]),
+                )
+            }
+
+    missing_starter_ids = tuple(
+        ticket_id for ticket_id in STARTER_TICKET_IDS
+        if ticket_id not in existing_starter_ids
+    )
+    target_tickets = {
+        ticket_id: ticket_id in existing_starter_ids
+        for ticket_id in DIAGNOSTIC_TICKET_IDS
+    }
+    if log:
+        LOGGER.info(
+            "ShopAssist database diagnostics stage=%s path=%s required_tables=%s "
+            "row_counts=%s target_tickets=%s missing_starter_ticket_count=%d",
+            stage, DB_PATH, table_status, row_counts, target_tickets, len(missing_starter_ids),
+        )
+    return {
+        "missing_tables": tuple(
+            name for name, exists in table_status.items() if not exists
+        ),
+        "missing_starter_ids": missing_starter_ids,
+    }
+
+
+def ensure_starter_data(*, initialize_schema=True, log_diagnostics=True):
+    """Ensure starter ticket IDs exist, additively filling any missing starter rows."""
+    try:
+        if initialize_schema:
+            init_db()
+        diagnostics = _database_diagnostics("before_seeding", log_diagnostics)
+        if diagnostics["missing_tables"]:
+            LOGGER.warning(
+                "ShopAssist database is missing tables path=%s missing_tables=%s; initializing schema",
+                DB_PATH, diagnostics["missing_tables"],
+            )
+            init_db()
+            diagnostics = _database_diagnostics("after_schema_init")
+    except (OSError, sqlite3.Error):
+        LOGGER.exception("ShopAssist database initialization failed path=%s", DB_PATH)
+        raise
+
+    missing_ids = diagnostics["missing_starter_ids"]
+    if not missing_ids:
+        if log_diagnostics:
+            LOGGER.info("ShopAssist starter data already complete; seeding skipped path=%s", DB_PATH)
         return False
-    _seed_data()
+
+    LOGGER.info(
+        "ShopAssist starter-data seeding started path=%s missing_starter_ticket_count=%d",
+        DB_PATH, len(missing_ids),
+    )
+    try:
+        inserted = _seed_data()
+        after = _database_diagnostics("after_seeding")
+        if after["missing_tables"] or after["missing_starter_ids"]:
+            raise RuntimeError(
+                "Starter-data seeding did not create all required tables and ticket IDs."
+            )
+    except (OSError, RuntimeError, sqlite3.Error):
+        LOGGER.exception("ShopAssist starter-data seeding failed path=%s", DB_PATH)
+        try:
+            _database_diagnostics("seeding_failed")
+        except (OSError, sqlite3.Error):
+            LOGGER.exception("ShopAssist failure diagnostics failed path=%s", DB_PATH)
+        raise
+
+    LOGGER.info(
+        "ShopAssist starter-data seeding completed path=%s inserted=%s",
+        DB_PATH, inserted,
+    )
     return True
 
 
 def main():
     init_db()
-    _seed_data()
+    inserted = _seed_data()
+    print(
+        f"Added {inserted['customers']} customers, {inserted['orders']} orders, "
+        f"{inserted['items']} items, and {inserted['tickets']} tickets to {DB_PATH}"
+    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import contextlib
 import io
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,11 +56,11 @@ class ShopAssistTests(unittest.TestCase):
         self.assertEqual(existing_customer["name"], "Existing Customer")
         self.assertNotIn("error", tools.get_ticket("T00042"))
         self.assertEqual(tools.get_ticket("T99999")["error"], "Ticket T99999 not found.")
-        self.assertFalse(generate_data.seed_if_empty())
+        self.assertFalse(generate_data.ensure_starter_data())
 
     def test_first_start_seeds_three_hundred_tickets_once(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertTrue(generate_data.seed_if_empty())
+        with self.assertLogs("generate_data", level="INFO") as captured:
+            self.assertTrue(generate_data.ensure_starter_data())
 
         self.assertEqual(db.query_one("SELECT COUNT(*) AS count FROM tickets")["count"], 300)
         for ticket_id in ("T00010", "T00042", "T00300"):
@@ -68,11 +69,20 @@ class ShopAssistTests(unittest.TestCase):
             )
             self.assertEqual(row["ticket_id"], ticket_id)
 
+        log_output = "\n".join(captured.output)
+        self.assertIn(str(db.DB_PATH), log_output)
+        self.assertIn("required_tables=", log_output)
+        self.assertIn("row_counts=", log_output)
+        self.assertIn("T00010", log_output)
+        self.assertIn("T00042", log_output)
+        self.assertIn("seeding completed", log_output)
+        self.assertNotIn("GROQ_API_KEY", log_output)
+
         counts_before = {
             table: db.query_one(f"SELECT COUNT(*) AS count FROM {table}")["count"]
             for table in ("customers", "orders", "order_items", "tickets")
         }
-        self.assertFalse(generate_data.seed_if_empty())
+        self.assertFalse(generate_data.ensure_starter_data())
         counts_after = {
             table: db.query_one(f"SELECT COUNT(*) AS count FROM {table}")["count"]
             for table in counts_before
@@ -84,6 +94,47 @@ class ShopAssistTests(unittest.TestCase):
         self.assertIsInstance(reply, str)
         self.assertNotIn("ticket t00042 not found", reply.lower())
         self.assertEqual(agent.ticket_reply("T99999"), "Ticket T99999 not found.")
+
+    def test_partial_database_seeds_missing_tickets_without_overwriting(self):
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO customers (customer_id, name, email) VALUES (?, ?, ?)",
+                ("C9000", "Existing Customer", "existing@example.com"),
+            )
+            conn.execute(
+                "INSERT INTO tickets (ticket_id, category, subject, message, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("T00042", "general", "Existing ticket", "Keep this ticket", "2026-12-17"),
+            )
+
+        with self.assertLogs("generate_data", level="INFO") as captured:
+            self.assertTrue(generate_data.ensure_starter_data())
+
+        self.assertEqual(db.query_one("SELECT COUNT(*) AS count FROM tickets")["count"], 300)
+        self.assertEqual(
+            db.query_one("SELECT message FROM tickets WHERE ticket_id = ?", ("T00042",))["message"],
+            "Keep this ticket",
+        )
+        self.assertEqual(
+            db.query_one("SELECT name FROM customers WHERE customer_id = ?", ("C9000",))["name"],
+            "Existing Customer",
+        )
+        self.assertTrue(any("seeding completed" in record for record in captured.output))
+        for ticket_id in ("T00010", "T00042", "T00300"):
+            self.assertIsNotNone(
+                db.query_one("SELECT ticket_id FROM tickets WHERE ticket_id = ?", (ticket_id,))
+            )
+
+    def test_seed_failure_is_logged_and_reraised(self):
+        with patch(
+            "generate_data._seed_data",
+            side_effect=sqlite3.OperationalError("simulated database failure"),
+        ):
+            with self.assertLogs("generate_data", level="ERROR") as captured:
+                with self.assertRaises(sqlite3.OperationalError):
+                    generate_data.ensure_starter_data()
+        self.assertTrue(any("seeding failed" in record for record in captured.output))
+        self.assertNotIn("GROQ_API_KEY", "\n".join(captured.output))
 
     def test_feedback_requires_matching_email_and_integer_rating(self):
         with contextlib.redirect_stdout(io.StringIO()):
