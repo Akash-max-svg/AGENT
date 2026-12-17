@@ -18,8 +18,9 @@ Set `GROQ_API_KEY` in a `.env` file next to `agent.py` (never commit that file),
 streamlit run app.py
 ```
 
-The app creates the SQLite schema on startup. A new database is intentionally empty; to add the included
-sample records for local testing, run:
+On first startup, the app creates the SQLite schema and adds the 200 starter customers, 600 orders, and 300
+tickets only if the database has no customers, orders, or tickets. Later reruns or restarts preserve existing
+records. To add missing starter records manually for local testing, run:
 
 ```powershell
 python generate_data.py
@@ -42,5 +43,6 @@ Deploy `app.py` with `requirements.txt` as the dependency file. In the app's **S
 GROQ_API_KEY = "your-groq-api-key"
 ```
 
-Cloud SQLite storage is local to the app instance and is not a durable shared database. The deployed app creates
-an empty schema automatically; add application data through your own approved data workflow.
+Cloud SQLite storage is local to an app instance and is not durable shared storage. A fresh instance will seed
+the starter dataset again; multiple instances can have separate database files. Use a managed persistent database
+for production customer data. No database migration has been made.

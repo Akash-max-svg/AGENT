@@ -1,11 +1,8 @@
-"""Generate ShopEase starter data in SQLite: 200 customers, 600 orders, 300 tickets.
-
-Run:  python generate_data.py      (recreates shopease.db from scratch)
-"""
+"""Add ShopEase starter data in SQLite without deleting existing records."""
 import random
 from datetime import date, timedelta
 
-from db import DB_PATH, init_db, transaction
+from db import DB_PATH, init_db, read, transaction
 
 TODAY = date.today()
 
@@ -138,10 +135,8 @@ def make_tickets(orders):
     return rows
 
 
-def main():
+def _seed_data():
     random.seed(42)
-    init_db()
-
     customers = make_customers()
     orders, items = make_orders(customers)
     tickets = make_tickets(orders)
@@ -174,6 +169,26 @@ def main():
 
     print(f"Added {customer_rows.rowcount} customers, {order_rows.rowcount} orders, "
           f"{item_rows.rowcount} items, and {ticket_rows.rowcount} tickets to {DB_PATH}")
+
+
+def seed_if_empty():
+    """Seed starter data only when the database has no customers, orders, or tickets."""
+    init_db()
+    with read() as conn:
+        has_data = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM customers) "
+            "OR EXISTS (SELECT 1 FROM orders) "
+            "OR EXISTS (SELECT 1 FROM tickets)"
+        ).fetchone()[0]
+    if has_data:
+        return False
+    _seed_data()
+    return True
+
+
+def main():
+    init_db()
+    _seed_data()
 
 
 if __name__ == "__main__":

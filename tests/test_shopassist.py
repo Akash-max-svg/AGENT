@@ -21,6 +21,13 @@ class ShopAssistTests(unittest.TestCase):
         db.DB_PATH = Path(self.temp_dir.name) / "nested" / "shopassist.db"
         generate_data.DB_PATH = db.DB_PATH
         db.init_db()
+
+    def tearDown(self):
+        db.DB_PATH = self.original_db_path
+        generate_data.DB_PATH = self.original_generator_db_path
+        self.temp_dir.cleanup()
+
+    def test_seed_is_additive_repeatable_and_creates_searchable_tickets(self):
         with db.transaction() as conn:
             conn.execute(
                 "INSERT INTO customers (customer_id, name, email) VALUES (?, ?, ?)",
@@ -29,12 +36,6 @@ class ShopAssistTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             generate_data.main()
 
-    def tearDown(self):
-        db.DB_PATH = self.original_db_path
-        generate_data.DB_PATH = self.original_generator_db_path
-        self.temp_dir.cleanup()
-
-    def test_seed_is_additive_repeatable_and_creates_searchable_tickets(self):
         existing_customer = db.query_one(
             "SELECT name FROM customers WHERE customer_id = ?", ("C0001",)
         )
@@ -54,8 +55,39 @@ class ShopAssistTests(unittest.TestCase):
         self.assertEqual(existing_customer["name"], "Existing Customer")
         self.assertNotIn("error", tools.get_ticket("T00042"))
         self.assertEqual(tools.get_ticket("T99999")["error"], "Ticket T99999 not found.")
+        self.assertFalse(generate_data.seed_if_empty())
+
+    def test_first_start_seeds_three_hundred_tickets_once(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(generate_data.seed_if_empty())
+
+        self.assertEqual(db.query_one("SELECT COUNT(*) AS count FROM tickets")["count"], 300)
+        for ticket_id in ("T00010", "T00042", "T00300"):
+            row = db.query_one(
+                "SELECT ticket_id FROM tickets WHERE ticket_id = ?", (ticket_id,)
+            )
+            self.assertEqual(row["ticket_id"], ticket_id)
+
+        counts_before = {
+            table: db.query_one(f"SELECT COUNT(*) AS count FROM {table}")["count"]
+            for table in ("customers", "orders", "order_items", "tickets")
+        }
+        self.assertFalse(generate_data.seed_if_empty())
+        counts_after = {
+            table: db.query_one(f"SELECT COUNT(*) AS count FROM {table}")["count"]
+            for table in counts_before
+        }
+        self.assertEqual(counts_after, counts_before)
+
+        with patch("agent.run_turn", return_value="Ticket handled."):
+            reply = agent.ticket_reply("T00042")
+        self.assertIsInstance(reply, str)
+        self.assertNotIn("ticket t00042 not found", reply.lower())
+        self.assertEqual(agent.ticket_reply("T99999"), "Ticket T99999 not found.")
 
     def test_feedback_requires_matching_email_and_integer_rating(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            generate_data.main()
         order = db.query_one(
             "SELECT o.order_id, c.email FROM orders o "
             "JOIN customers c ON c.customer_id = o.customer_id "

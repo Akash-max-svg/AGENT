@@ -7,12 +7,13 @@ import streamlit as st
 
 import agent
 import tools
-from db import init_db, query_one
+from db import query_one
+from generate_data import seed_if_empty
 
 
 @st.cache_resource
 def _initialize_database():
-    init_db()
+    seed_if_empty()
     return True
 
 
